@@ -1,0 +1,346 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+NEAK kötelező várólisták — klaszterelemzés
+==========================================
+A magyar műtéti várólisták viselkedési tipológiája K-közép (K-means)
+klaszterezéssel, öt standardizált jellemző alapján.
+
+Bemenet : két NEAK-lekérdezés Excel-fájlja (bázisidőpont + célidőpont).
+Kimenet : klaszter-hozzárendelés (JSON) + három diagram (PNG).
+
+Adatforrás: NEAK várólisták tételes lekérdezése (jogviszony.neak.gov.hu)
+Szerző    : Moró Ákos, egészségügyi közgazdász, 2026.
+
+Futtatás:
+    pip install pandas numpy scikit-learn matplotlib openpyxl
+    python neak_klaszter_elemzes.py
+"""
+
+import re
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
+from sklearn.preprocessing import StandardScaler
+from sklearn.cluster import KMeans
+from sklearn.metrics import silhouette_score
+
+# ─────────────────────────────────────────────────────────────────────────────
+# KONFIGURÁCIÓ
+# ─────────────────────────────────────────────────────────────────────────────
+BAZIS_FAJL = "neak_d1.xlsx"       # korábbi lekérdezés (trendbázis, pl. 2026.05.27)
+CEL_FAJL   = "neak_d5.xlsx"       # aktuális lekérdezés (elemzési állapot, pl. 2026.07.07)
+MIN_LISTA  = 10                   # ez alatti listaméretet zajként kiszűrünk
+K_CLUSTERS = 4                    # klaszterszám (indoklás a jelentés 1.2 fejezetében)
+RANDOM_ST  = 42
+
+# A jellemzők winsorizálási (vágási) határai — a szélsőértékek tompítására,
+# hogy néhány kiugró pont ne dominálja a klaszterezést.
+FELSZ_CAP  = 5.0                  # felszámolási idő felső vágása (év)
+TREND_LO, TREND_HI = -60, 100     # 42 napos trend vágása (%)
+RES_LO,  RES_HI    = -100, 300    # medián–átlag rés vágása (nap)
+
+# Egységes vizuális stílus
+KEKV="#1f4e79"; KEK2="#2e75b6"; PIROS="#c00000"; ZOLD="#375623"
+NARANCS="#ed7d31"; LILA="#7030a0"; SZURKE="#8a8a8a"; HALVANY="#e6e8eb"
+BETU="DejaVu Sans"
+plt.rcParams["font.family"] = BETU
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 1. ADATBETÖLTÉS
+# ─────────────────────────────────────────────────────────────────────────────
+def parse_nap(v):
+    """Az 'x nap' szöveges mezőből kiszedi az első egész számot."""
+    try:
+        if v is None or (isinstance(v, float) and np.isnan(v)):
+            return None
+        m = re.search(r"(\d+)", str(v))
+        return int(m.group(1)) if m else None
+    except Exception:
+        return None
+
+
+def betolt(fname):
+    """
+    NEAK-Excel betöltése. A régi export lapja 'Ellátás típusa szerint',
+    az újé 'Nyers adatok'; a fejléc a 3. sorban van (header=2).
+    Pozíció szerint olvasunk, mert az oszlopfejlécek időnként változnak.
+    """
+    try:
+        df = pd.read_excel(fname, sheet_name="Ellátás típusa szerint", header=2)
+    except Exception:
+        df = pd.read_excel(fname, sheet_name="Nyers adatok", header=2)
+
+    df = df[df.iloc[:, 0].isin(["Kötelező", "Kapacitáshiány"])].copy()
+    out = pd.DataFrame({
+        "Kat":       df.iloc[:, 0],
+        "OENOcsop":  df.iloc[:, 2],
+        "Terseg":    df.iloc[:, 4],
+        "Intezmeny": df.iloc[:, 5],
+        "Var60":     pd.to_numeric(df.iloc[:, 6], errors="coerce").fillna(0).astype(int),
+        "Ell6ho":    pd.to_numeric(df.iloc[:, 7], errors="coerce").fillna(0).astype(int),
+        "MedSz":     df.iloc[:, 8].apply(parse_nap),
+        "AtlSz":     df.iloc[:, 9].apply(parse_nap),
+    })
+    return out
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 2. JELLEMZŐ-ÉPÍTÉS
+#    Elemzési egység = intézmény × ellátástípus ("lista").
+#    Öt jellemző: méret, átlagos várakozás, felszámolási idő, trend, rés.
+# ─────────────────────────────────────────────────────────────────────────────
+def jellemzok(d_bazis, d_cel):
+    agg = {"Var60": "sum", "Ell6ho": "sum", "MedSz": "mean",
+           "AtlSz": "mean", "Terseg": "first", "Kat": "first"}
+    g_bazis = d_bazis.groupby(["Intezmeny", "OENOcsop"]).agg(agg)
+    g_cel   = d_cel.groupby(["Intezmeny", "OENOcsop"]).agg(agg)
+
+    rows = []
+    for idx, r5 in g_cel.iterrows():
+        if r5["Var60"] < MIN_LISTA:      # zajszűrés: kis listák ki
+            continue
+        if idx not in g_bazis.index:     # trendbázis nélküli (új) listák ki
+            continue
+        r1 = g_bazis.loc[idx]
+        if r1["Var60"] < 1:
+            continue
+
+        felsz = r5["Var60"] / (r5["Ell6ho"] * 2) if r5["Ell6ho"] > 0 else np.nan
+        atl = r5["AtlSz"] if pd.notna(r5["AtlSz"]) else np.nan
+        med = r5["MedSz"] if pd.notna(r5["MedSz"]) else np.nan
+
+        rows.append({
+            "Intezmeny": idx[0], "OENOcsop": idx[1],
+            "Terseg": r5["Terseg"], "Kat": r5["Kat"],
+            "Var60": int(r5["Var60"]),
+            "AtlSz": atl,
+            "MedSz": med,
+            # felszámolási idő: a lista ledolgozása a jelenlegi ütemmel (év)
+            "Felsz": felsz,
+            # 42 napos trend: az állomány százalékos változása
+            "Trend42": (r5["Var60"] - r1["Var60"]) / r1["Var60"] * 100,
+            # medián–átlag rés: az eloszlási aszimmetria közvetett jelzője
+            "Res": (atl - med) if (pd.notna(atl) and pd.notna(med)) else np.nan,
+        })
+
+    F = pd.DataFrame(rows).dropna(subset=["AtlSz", "Felsz", "Trend42", "Res"])
+    return F.reset_index(drop=True)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 3. KLASZTEREZÉS
+# ─────────────────────────────────────────────────────────────────────────────
+def klaszterez(F, k=K_CLUSTERS):
+    X = F.copy()
+    # transzformációk: log a jobbra ferde méreteloszlásra + winsorizálás
+    X["logVar"]  = np.log10(X["Var60"])
+    X["Felsz_w"] = X["Felsz"].clip(upper=FELSZ_CAP)
+    X["Trend_w"] = X["Trend42"].clip(lower=TREND_LO, upper=TREND_HI)
+    X["Res_w"]   = X["Res"].clip(lower=RES_LO, upper=RES_HI)
+
+    feat = ["logVar", "AtlSz", "Felsz_w", "Trend_w", "Res_w"]
+    Z = StandardScaler().fit_transform(X[feat])
+
+    # klaszterszám-diagnosztika (silhouette): tájékoztatásul kiírjuk
+    print("Silhouette-értékek klaszterszám szerint:")
+    for kk in range(2, 7):
+        km = KMeans(n_clusters=kk, n_init=25, random_state=RANDOM_ST).fit(Z)
+        print(f"  k={kk}: {silhouette_score(Z, km.labels_):.3f}")
+
+    km = KMeans(n_clusters=k, n_init=25, random_state=RANDOM_ST).fit(Z)
+    X["cluster"] = km.labels_
+
+    # Klaszterek átnevezése a profil szerint, stabil (adatfüggetlen) logikával:
+    #  - legnagyobb átlagos rés            -> K2 (kettős sebességű)
+    #  - legmagasabb medián trend          -> K4 (kis bázisú felfutók)
+    #  - a maradékból nagyobb átlagos vár. -> K1 (krónikus túlterheltség)
+    #  - a legkisebb átlagos várakozás     -> K3 (működő üzemi sáv)
+    prof = X.groupby("cluster").agg(
+        n=("Var60", "size"), res=("Res", "median"),
+        atl=("AtlSz", "mean"), trend=("Trend42", "median")).reset_index()
+
+    k2 = prof.loc[prof["res"].idxmax(), "cluster"]
+    k4 = prof.loc[prof["trend"].idxmax(), "cluster"]
+    maradek = prof[~prof["cluster"].isin([k2, k4])].sort_values("atl", ascending=False)
+    k1 = maradek.iloc[0]["cluster"]
+    k3 = maradek.iloc[-1]["cluster"]
+
+    nevmap = {
+        k1: "K1 – Krónikus túlterheltség",
+        k2: "K2 – Kettős sebességű ellátás",
+        k3: "K3 – Működő üzemi sáv",
+        k4: "K4 – Kis bázisú felfutók",
+    }
+    X["Klaszter"] = X["cluster"].map(nevmap)
+    return X
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 4. PROFIL-ÖSSZEFOGLALÓ
+# ─────────────────────────────────────────────────────────────────────────────
+def profil(X):
+    p = X.groupby("Klaszter").agg(
+        n=("Var60", "size"),
+        ossz_var=("Var60", "sum"),
+        var_median=("Var60", "median"),
+        atl_var=("AtlSz", "mean"),
+        felsz_median=("Felsz", "median"),
+        trend_median=("Trend42", "median"),
+        res_median=("Res", "median"),
+    ).round(1)
+    print("\n=== KLASZTER-PROFILOK ===")
+    print(p.to_string())
+    ossz = X["Var60"].sum()
+    print(f"\nÖsszes lefedett várakozó: {ossz:,} fő")
+    return p
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 5. DIAGRAMOK
+# ─────────────────────────────────────────────────────────────────────────────
+SZINEK = {
+    "K1 – Krónikus túlterheltség": PIROS,
+    "K2 – Kettős sebességű ellátás": NARANCS,
+    "K3 – Működő üzemi sáv": KEK2,
+    "K4 – Kis bázisú felfutók": LILA,
+}
+
+ROVID = {
+    "Budapesti Uzsoki Utcai Kórház": "Uzsoki", "Szegedi Tudományegyetem": "SZTE",
+    "Semmelweis Egyetem Klinikai Központ": "Semmelweis",
+    "Zala Vármegyei Szent Rafael": "Zala", "Heves Vármegyei Markhot Ferenc": "Markhot",
+    "Tolna Vármegyei Balassa János": "Tolna Balassa",
+    "Fejér Vármegyei Szent György": "Fejér Szt.György",
+    "Észak-Pesti Centrumkórház": "Honvédkórház",
+    "Vas Vármegyei Markusovszky": "Vas Markusovszky",
+    "Komárom-Esztergom Vármegyei Szent Borbála": "Komárom Szt.Borbála",
+    "Borsod-Abaúj-Zemplén": "BAZ", "Veszprém Vármegyei Csolnoky": "Veszprém",
+    "Kiskunhalasi Semmelweis": "Kiskunhalas",
+}
+
+def rovid_nev(nev):
+    for k, v in ROVID.items():
+        if k in nev:
+            return v
+    return nev[:18]
+
+def rovid_oeno(oe):
+    for kulcs, cimke in [("Térd", "térd"), ("Csípő", "csípő"), ("Szaru", "szaruhártya"),
+                         ("Ortop", "ortop. kisműtét"), ("Szürke", "szürkehályog"),
+                         ("Mandula", "mandula"), ("Hasfali", "sérv")]:
+        if kulcs in oe:
+            return cimke
+    return oe[:12]
+
+def mszam(x):
+    return f"{int(x):,}".replace(",", "\u00A0")
+
+
+def abra_terkep(X, path="kl1_terkep.png"):
+    """Klasztertérkép: átlagos várakozás × felszámolási idő, buborék = méret."""
+    fig, ax = plt.subplots(figsize=(12, 7.5), dpi=160)
+    fig.patch.set_facecolor("white"); ax.set_facecolor("white")
+    for kl, c in SZINEK.items():
+        s = X[X["Klaszter"] == kl]
+        ax.scatter(s["AtlSz"], s["Felsz"].clip(upper=7.5), s=s["Var60"] / 4.5,
+                   c=c, alpha=0.62, edgecolors="white", linewidths=1.3,
+                   zorder=3, label=f"{kl} (n={len(s)})")
+    ax.axhline(1.5, color="#888", lw=1.1, ls="--", alpha=0.6, zorder=1)
+    ax.set_xlabel("Átlagos várakozási idő (nap)", color="#333", fontsize=12, fontweight="bold")
+    ax.set_ylabel("Felszámolási idő (év, 7,5-nél vágva)", color="#333", fontsize=12, fontweight="bold")
+    ax.tick_params(colors=SZURKE, labelsize=10.5)
+    ax.grid(True, color=HALVANY, lw=0.9, zorder=0); ax.set_axisbelow(True)
+    for sp in ("top", "right"):
+        ax.spines[sp].set_visible(False)
+    leg = ax.legend(fontsize=10, framealpha=0.96, loc="upper left",
+                    markerscale=0.6, title="Klaszterek", title_fontsize=10.5)
+    leg.get_title().set_fontweight("bold")
+    fig.text(0.01, 0.975, "Klasztertérkép — intézményi várólisták négy csoportban",
+             fontsize=13.5, fontweight="bold", color=KEKV, va="top")
+    fig.tight_layout(rect=[0, 0.03, 1, 0.93])
+    fig.savefig(path, dpi=160, bbox_inches="tight", facecolor="white")
+    plt.close()
+
+
+def abra_dumbbell(X, path="kl2_dumbbell.png"):
+    """A K2 klaszter medián vs. átlagos várakozása (dumbbell-diagram)."""
+    k2 = X[X["Klaszter"] == "K2 – Kettős sebességű ellátás"].sort_values("Res")
+    cimkek = [f"{rovid_nev(r['Intezmeny'])} – {rovid_oeno(r['OENOcsop'])}"
+              for _, r in k2.iterrows()]
+    med, atl = k2["MedSz"].values, k2["AtlSz"].values
+    y = np.arange(len(k2))
+    fig, ax = plt.subplots(figsize=(12, 7), dpi=160)
+    fig.patch.set_facecolor("white"); ax.set_facecolor("white")
+    for i, (m, a) in enumerate(zip(med, atl)):
+        ax.plot([m, a], [i, i], color="#c9d6e4", lw=3.5, zorder=2)
+    ax.scatter(med, y, s=130, color=ZOLD, zorder=3, label="Medián várakozás",
+               edgecolors="white", linewidths=1.2)
+    ax.scatter(atl, y, s=130, color=PIROS, zorder=3, label="Átlagos várakozás",
+               edgecolors="white", linewidths=1.2)
+    ax.set_yticks(y); ax.set_yticklabels(cimkek, fontsize=10)
+    ax.tick_params(axis="y", length=0, pad=6)
+    ax.set_xlabel("Várakozási idő (nap)", color="#333", fontsize=12, fontweight="bold")
+    ax.xaxis.grid(True, color=HALVANY, lw=0.9, zorder=0); ax.set_axisbelow(True)
+    for sp in ("top", "right", "left"):
+        ax.spines[sp].set_visible(False)
+    ax.legend(fontsize=10.5, loc="lower right", framealpha=0.96)
+    fig.text(0.01, 0.975, "Kettős sebességű ellátás (K2): medián vs. átlagos várakozás",
+             fontsize=13.5, fontweight="bold", color=KEKV, va="top")
+    fig.tight_layout(rect=[0, 0.03, 1, 0.93])
+    fig.savefig(path, dpi=160, bbox_inches="tight", facecolor="white")
+    plt.close()
+
+
+def abra_sulyok(X, path="kl3_sulyok.png"):
+    """A klaszterek súlya: elemzési egységek és várakozók megoszlása."""
+    rend = ["K1 – Krónikus túlterheltség", "K2 – Kettős sebességű ellátás",
+            "K3 – Működő üzemi sáv", "K4 – Kis bázisú felfutók"]
+    n_vals  = [len(X[X["Klaszter"] == k]) for k in rend]
+    fo_vals = [X[X["Klaszter"] == k]["Var60"].sum() for k in rend]
+    cols    = [SZINEK[k] for k in rend]
+
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5.2), dpi=160)
+    fig.patch.set_facecolor("white")
+    for ax, (vals, cim) in zip(axes, [(n_vals, f"Elemzési egységek (n={len(X)})"),
+                                       (fo_vals, f"Várakozók ({mszam(sum(fo_vals))} fő)")]):
+        _, _, at = ax.pie(vals, colors=cols, autopct=lambda p: f"{p:.0f}%",
+                          startangle=90, counterclock=False,
+                          wedgeprops=dict(width=0.44, edgecolor="white", linewidth=2.5),
+                          pctdistance=0.77, textprops=dict(fontsize=11))
+        for t in at:
+            t.set_fontweight("bold"); t.set_color("white")
+        ax.set_title(cim, fontsize=12, color=KEKV, fontweight="bold", pad=10)
+    handles = [mpatches.Patch(color=SZINEK[k], label=k) for k in rend]
+    fig.legend(handles=handles, loc="lower center", ncol=2, fontsize=10, framealpha=0)
+    fig.tight_layout(rect=[0, 0.12, 1, 0.95])
+    fig.savefig(path, dpi=160, bbox_inches="tight", facecolor="white")
+    plt.close()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# FŐPROGRAM
+# ─────────────────────────────────────────────────────────────────────────────
+def main():
+    d_bazis = betolt(BAZIS_FAJL)
+    d_cel   = betolt(CEL_FAJL)
+
+    F = jellemzok(d_bazis, d_cel)
+    print(f"Elemzési egységek (intézmény × lista): {len(F)}")
+
+    X = klaszterez(F, k=K_CLUSTERS)
+    profil(X)
+
+    X.to_json("klaszter_eredmeny.json", orient="records", force_ascii=False)
+    abra_terkep(X)
+    abra_dumbbell(X)
+    abra_sulyok(X)
+    print("\nKész: klaszter_eredmeny.json + kl1_terkep.png, kl2_dumbbell.png, kl3_sulyok.png")
+
+
+if __name__ == "__main__":
+    main()
